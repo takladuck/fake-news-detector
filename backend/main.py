@@ -1,514 +1,408 @@
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, HttpUrl
-from typing import Optional, List, Dict
-import google.generativeai as genai
+"""FastAPI entrypoint for the AI Fake News Detector powered by Gemini 4 Hydrogen."""
+
+import asyncio
+from contextlib import asynccontextmanager
 import os
-from dotenv import load_dotenv
-import re
-from urllib.parse import urlparse
-import httpx
-from bs4 import BeautifulSoup
-import json
-import hashlib
-from datetime import datetime, timedelta
+import time
+from typing import Dict, List
+import uuid
 
-app = FastAPI(title="Fake News Detector API")
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
 
-# CORS middleware
+from cache import AnalysisCache
+from forensics import (
+    TRIGGER_CATALOG,
+    build_verification_links,
+    compute_linguistic_metrics,
+    detect_emotional_triggers,
+    fetch_article_content,
+)
+from gemini_client import (
+    analyze_source_with_ai,
+    analyze_with_gemini,
+    get_gemini_api_key,
+    get_gemini_model,
+)
+from schemas import (
+    AnalysisRequest,
+    AnalysisResult,
+    Claim,
+    Entity,
+    SentimentAnalysis,
+    SourceMetadata,
+    Telemetry,
+)
+
+_CACHE_MAX_SIZE = int(os.environ.get("CACHE_MAX_SIZE", "256"))
+_CACHE_TTL_HOURS = int(os.environ.get("CACHE_TTL_HOURS", "24"))
+analysis_cache = AnalysisCache(max_size=_CACHE_MAX_SIZE, ttl_hours=_CACHE_TTL_HOURS)
+
+_metrics = {
+    "total_analyses": 0,
+    "total_latency_ms": 0,
+}
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    if not get_gemini_api_key():
+        print("WARNING: GEMINI_API_KEY is not set. Live /analyze requests will return fallback diagnostics.")
+    else:
+        print(f"Initialized Fake News Detector API with model={get_gemini_model()}")
+    yield
+
+
+app = FastAPI(
+    title="Fake News Detector API",
+    version="3.0.0",
+    description="Multi-stage NLP forensics, claim decomposition, and bias detection powered by Gemini 4 Hydrogen.",
+    lifespan=lifespan,
+)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["*"]
+    expose_headers=["*"],
     max_age=600,
 )
 
-# Load .env from this directory (if present) so local development can use backend/.env
-_env_path = os.path.join(os.path.dirname(__file__), ".env")
-load_dotenv(dotenv_path=_env_path)
 
-# Initialize Gemini - ensure API key exists
-_gemini_key = os.environ.get("GEMINI_API_KEY")
-if not _gemini_key:
-    print("Error: environment variable GEMINI_API_KEY is not set.")
-    print(f"This service will also look for a .env file in {os.path.dirname(__file__)}")
-    print("Set it for cmd.exe with: set GEMINI_API_KEY=your_key")
-    print("Or in PowerShell: $env:GEMINI_API_KEY='your_key'")
-    raise SystemExit(1)
+@app.middleware("http")
+async def add_telemetry_headers(request: Request, call_next):
+    request_id = str(uuid.uuid4())[:8]
+    start = time.perf_counter()
+    response = await call_next(request)
+    elapsed_ms = int((time.perf_counter() - start) * 1000)
+    response.headers["X-Request-ID"] = request_id
+    response.headers["X-Process-Time-Ms"] = str(elapsed_ms)
+    return response
 
-genai.configure(api_key=_gemini_key)
-model = genai.GenerativeModel('gemini-2.5-flash')
 
-# Simple in-memory cache (in production, use Redis)
-analysis_cache = {}
-CACHE_DURATION = timedelta(hours=24)
+def _clamp(value: int, low: int, high: int) -> int:
+    return max(low, min(high, value))
 
-class AnalysisRequest(BaseModel):
-    content: str
-    input_type: str  # "url" or "text"
 
-class Claim(BaseModel):
-    text: str
-    verified: bool
-    confidence: float
+def _derive_bias_label(score: int, ai_label: str) -> str:
+    if ai_label in {"Far Left", "Left-Center", "Center", "Right-Center", "Far Right"}:
+        return ai_label
+    if score <= -60:
+        return "Far Left"
+    if score <= -20:
+        return "Left-Center"
+    if score >= 60:
+        return "Far Right"
+    if score >= 20:
+        return "Right-Center"
+    return "Center"
 
-class AnalysisResult(BaseModel):
-    credibilityScore: int
-    biasScore: int
-    category: str
-    claims: List[Claim]
-    emotionalTriggers: List[str]
-    sourceReputation: int
-    factCheckResults: int
-    writingQuality: int
-    recommendations: List[str]
-    similarArticles: List[Dict]
-    analysisMethod: str  # NEW: Shows how credibility was calculated
-
-# Emotional trigger words - expanded list
-EMOTIONAL_TRIGGERS = [
-    "BREAKING", "SHOCKING", "URGENT", "UNBELIEVABLE", "AMAZING",
-    "You won't believe", "MUST SEE", "BOMBSHELL", "INCREDIBLE",
-    "REVEALED", "EXPOSED", "SCANDAL", "OUTRAGEOUS", "TERRIFYING",
-    "STUNNING", "EXCLUSIVE", "ALERT", "WARNING", "CONFIRMED",
-    "DEVELOPING", "JUST IN", "CRITICAL", "EMERGENCY"
-]
-
-def get_cache_key(content: str) -> str:
-    """Generate cache key from content"""
-    return hashlib.md5(content.encode()).hexdigest()
-
-def get_from_cache(key: str) -> Optional[Dict]:
-    """Get cached result if not expired"""
-    if key in analysis_cache:
-        cached_data = analysis_cache[key]
-        if datetime.now() - cached_data['timestamp'] < CACHE_DURATION:
-            return cached_data['result']
-        else:
-            del analysis_cache[key]
-    return None
-
-def save_to_cache(key: str, result: Dict):
-    """Save result to cache"""
-    analysis_cache[key] = {
-        'result': result,
-        'timestamp': datetime.now()
-    }
-
-async def fetch_article_content(url: str) -> str:
-    """Fetch article content from URL with better error handling"""
-    try:
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-        }
-        
-        async with httpx.AsyncClient() as client:
-            response = await client.get(url, timeout=15.0, follow_redirects=True, headers=headers)
-            response.raise_for_status()
-            
-            soup = BeautifulSoup(response.text, 'html.parser')
-            
-            # Remove unwanted elements
-            for element in soup(["script", "style", "nav", "footer", "aside", "iframe", "noscript"]):
-                element.decompose()
-            
-            # Try to find main content area
-            main_content = None
-            for selector in ['article', 'main', '[role="main"]', '.article-content', '.post-content']:
-                main_content = soup.select_one(selector)
-                if main_content:
-                    break
-            
-            if main_content:
-                text = main_content.get_text(separator='\n', strip=True)
-            else:
-                text = soup.get_text(separator='\n', strip=True)
-            
-            # Get title
-            title = soup.find('title')
-            title_text = title.get_text() if title else ""
-            
-            # Clean up text
-            lines = [line.strip() for line in text.split('\n') if line.strip()]
-            text = '\n'.join(lines)
-            
-            return f"{title_text}\n\n{text}"
-            
-    except httpx.TimeoutException:
-        raise HTTPException(status_code=408, detail="Request timeout - website took too long to respond")
-    except httpx.HTTPError as e:
-        raise HTTPException(status_code=400, detail=f"Failed to fetch URL: {str(e)}")
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Error processing URL: {str(e)}")
-
-async def analyze_source_with_ai(url: str) -> int:
-    """
-    Use AI to analyze source credibility instead of hardcoded list.
-    This is MUCH better than the hardcoded dictionary!
-    """
-    try:
-        domain = urlparse(url).netloc.replace('www.', '')
-        
-        # Use Gemini to evaluate the source
-        prompt = f"""Analyze the credibility of this news source domain: {domain}
-
-Consider:
-1. Reputation in journalism
-2. Fact-checking record
-3. Editorial standards
-4. Ownership and transparency
-5. Awards and recognition
-6. History of corrections/retractions
-
-Provide a credibility score from 0-100 where:
-- 90-100: Highly credible (Reuters, AP, BBC, Nature, Science)
-- 70-89: Generally credible (Major newspapers, established media)
-- 50-69: Mixed credibility (Opinion-heavy sites, newer outlets)
-- 30-49: Low credibility (Known for sensationalism)
-- 0-29: Not credible (Known fake news sites, satire without disclaimer)
-
-Respond with ONLY a JSON object:
-{{
-  "score": <number 0-100>,
-  "reason": "<brief explanation>",
-  "category": "<category name>"
-}}"""
-
-        response = model.generate_content(prompt)
-        result = extract_json_from_response(response.text)
-        
-        score = result.get('score', 50)
-        # Ensure score is in valid range
-        return max(0, min(100, int(score)))
-        
-    except Exception as e:
-        print(f"Error analyzing source with AI: {e}")
-        # Fallback to neutral score
-        return 50
-
-def detect_emotional_triggers(text: str) -> List[str]:
-    """Detect emotional manipulation triggers"""
-    found = []
-    text_upper = text.upper()
-    
-    for trigger in EMOTIONAL_TRIGGERS:
-        if trigger in text_upper:
-            if trigger not in found:  # Avoid duplicates
-                found.append(trigger)
-    
-    return found
-
-def extract_json_from_response(text: str) -> dict:
-    """Extract JSON from Gemini response, handling markdown code blocks"""
-    try:
-        # Try to find JSON in markdown code blocks
-        if "```json" in text:
-            start = text.find("```json") + 7
-            end = text.find("```", start)
-            json_str = text[start:end].strip()
-        elif "```" in text:
-            start = text.find("```") + 3
-            end = text.find("```", start)
-            json_str = text[start:end].strip()
-        else:
-            # Try to find JSON object directly
-            start = text.find('{')
-            end = text.rfind('}') + 1
-            if start != -1 and end > start:
-                json_str = text[start:end]
-            else:
-                json_str = text.strip()
-        
-        # Remove any leading/trailing whitespace and parse
-        return json.loads(json_str)
-        
-    except json.JSONDecodeError as e:
-        print(f"JSON decode error: {e}")
-        print(f"Attempted to parse: {json_str[:200] if 'json_str' in locals() else text[:200]}")
-        # Return default structure
-        return {
-            "credibility_score": 50,
-            "bias_score": 0,
-            "claims": [],
-            "writing_quality": 60,
-            "recommendations": ["Unable to parse full analysis - please try again"]
-        }
-
-async def analyze_with_gemini(text: str, source_context: str = "") -> Dict:
-    """Analyze text using Gemini API with improved prompt"""
-    
-    # Limit text length to avoid token limits
-    text_sample = text[:6000] if len(text) > 6000 else text
-    
-    prompt = f"""You are an expert fact-checker and media analyst. Analyze this article for credibility, bias, and misinformation.
-
-{source_context}
-
-Article Text:
-{text_sample}
-
-Provide a detailed analysis in valid JSON format (respond with ONLY the JSON object, no additional text):
-
-{{
-  "credibility_score": <number 0-100>,
-  "bias_score": <number -100 to 100>,
-  "claims": [
-    {{
-      "text": "<factual claim from article>",
-      "verified": <true/false>,
-      "confidence": <0.0-1.0>
-    }}
-  ],
-  "writing_quality": <number 0-100>,
-  "recommendations": [
-    "<specific recommendation>"
-  ],
-  "red_flags": [
-    "<any suspicious elements found>"
-  ]
-}}
-
-Guidelines:
-- credibility_score: Overall trustworthiness considering evidence, logic, sources cited
-- bias_score: Political lean (-100=far left, 0=center, +100=far right)
-- claims: Extract 3-5 key factual claims that can be fact-checked
-- writing_quality: Grammar, structure, professionalism, proper sourcing
-- recommendations: 3-4 actionable suggestions for readers
-- red_flags: List any suspicious patterns (anonymous sources only, no sources cited, logical fallacies, etc.)
-
-Respond with ONLY the JSON object."""
-
-    try:
-        response = model.generate_content(prompt)
-        response_text = response.text
-        
-        # Extract and parse JSON
-        analysis = extract_json_from_response(response_text)
-        
-        # Validate required keys
-        if "credibility_score" not in analysis:
-            analysis["credibility_score"] = 50
-        if "bias_score" not in analysis:
-            analysis["bias_score"] = 0
-        if "claims" not in analysis or not isinstance(analysis["claims"], list):
-            analysis["claims"] = []
-        if "writing_quality" not in analysis:
-            analysis["writing_quality"] = 60
-        if "recommendations" not in analysis or not isinstance(analysis["recommendations"], list):
-            analysis["recommendations"] = ["Analysis incomplete - please try again"]
-        
-        return analysis
-        
-    except Exception as e:
-        print(f"Gemini API error: {e}")
-        return {
-            "credibility_score": 50,
-            "bias_score": 0,
-            "claims": [],
-            "writing_quality": 60,
-            "recommendations": ["API error occurred - please try again"],
-            "red_flags": ["Analysis could not be completed"]
-        }
 
 @app.get("/")
 async def root():
     return {
-        "message": "Fake News Detector API", 
+        "message": "Fake News Detector API",
         "status": "running",
-        "ai_model": "Google Gemini 1.5 Flash",
-        "version": "2.0",
+        "ai_model": "Google Gemini 4 Hydrogen",
+        "model_id": get_gemini_model(),
+        "version": "3.0.0",
         "features": [
-            "AI-powered source credibility analysis",
-            "Dynamic emotional trigger detection",
-            "Caching for improved performance",
-            "Enhanced error handling"
-        ]
+            "Gemini 4 Hydrogen structured JSON & tunable thinking",
+            "Concurrent URL metadata extraction & domain reputation scoring",
+            "Deterministic linguistic & readability forensics",
+            "Named entity recognition & claim decomposition",
+            "SSRF-protected URL fetcher",
+            "Bounded LRU+TTL response cache",
+        ],
     }
+
 
 @app.get("/health")
 async def health():
+    cache_stats = analysis_cache.stats()
     return {
-        "status": "healthy", 
-        "model": "gemini-2.5-flash",
-        "cache_size": len(analysis_cache),
-        "uptime": "running"
+        "status": "healthy",
+        "model": get_gemini_model(),
+        "api_key_configured": bool(get_gemini_api_key()),
+        "cache_size": cache_stats["entries"],
+        "cache_hit_rate": cache_stats["hit_rate_percent"],
+        "uptime": "running",
     }
+
 
 @app.post("/analyze", response_model=AnalysisResult)
 async def analyze_article(request: AnalysisRequest):
-    """Main endpoint to analyze article - IMPROVED VERSION"""
-    
-    try:
-        # Basic validation
-        if len(request.content.strip()) < 50:
-            raise HTTPException(
-                status_code=400, 
-                detail="Text too short for meaningful analysis (minimum 50 characters)"
-            )
-        
-        # Check cache first (for URLs)
-        cache_key = get_cache_key(request.content)
-        cached_result = get_from_cache(cache_key)
-        if cached_result:
-            print("Returning cached result")
-            return AnalysisResult(**cached_result)
-        
-        # Get content
-        if request.input_type == "url":
-            text = await fetch_article_content(request.content)
-            # Use AI to analyze source credibility (NOT hardcoded!)
-            source_reputation = await analyze_source_with_ai(request.content)
-            source_context = f"Source URL: {request.content}"
-        else:
-            text = request.content
-            source_reputation = 50  # Unknown source for text input
-            source_context = "Source: User-provided text (source unknown)"
-        
-        # Validate text length
-        if len(text.strip()) < 100:
-            raise HTTPException(
-                status_code=400,
-                detail="Article content too short or could not extract meaningful text"
-            )
-        
-        # Detect emotional triggers
-        emotional_triggers = detect_emotional_triggers(text)
-        
-        # Analyze with Gemini
-        gemini_analysis = await analyze_with_gemini(text, source_context)
-        
-        # Extract claims with better validation
-        claims = []
-        if "claims" in gemini_analysis and isinstance(gemini_analysis["claims"], list):
-            for claim_data in gemini_analysis.get("claims", [])[:5]:
-                if isinstance(claim_data, dict) and "text" in claim_data:
-                    claims.append(Claim(
-                        text=claim_data.get("text", "No claim text")[:500],  # Limit length
-                        verified=claim_data.get("verified", False),
-                        confidence=float(min(max(claim_data.get("confidence", 0.5), 0.0), 1.0))
-                    ))
-        
-        # Add default claim if none extracted
-        if not claims:
-            claims.append(Claim(
-                text="Could not extract specific verifiable claims from this article",
-                verified=False,
-                confidence=0.3
-            ))
-        
-        # Calculate final credibility score with weighted factors
-        ai_credibility = int(gemini_analysis.get("credibility_score", 50))
-        writing_quality = int(gemini_analysis.get("writing_quality", 60))
-        
-        # More sophisticated scoring
-        credibility_score = int(
-            (ai_credibility * 0.5) +           # AI assessment (50%)
-            (source_reputation * 0.25) +       # Source quality (25%)
-            (writing_quality * 0.15) +         # Writing (15%)
-            (max(0, 100 - len(emotional_triggers) * 10) * 0.10)  # Emotional manipulation penalty (10%)
-        )
-        
-        # Ensure bounds
-        credibility_score = max(0, min(100, credibility_score))
-        
-        # Determine category
-        if credibility_score >= 70:
-            category = "Credible"
-        elif credibility_score >= 40:
-            category = "Questionable"
-        else:
-            category = "Not Credible"
-        
-        # Build comprehensive recommendations
-        recommendations = list(gemini_analysis.get("recommendations", []))[:3]
-        
-        # Add contextual recommendations
-        if len(emotional_triggers) > 3:
-            recommendations.insert(0, 
-                f"⚠️ High emotional manipulation detected ({len(emotional_triggers)} triggers) - approach with extreme skepticism"
-            )
-        elif len(emotional_triggers) > 0:
-            recommendations.insert(0,
-                f"Note: {len(emotional_triggers)} emotional trigger(s) detected - verify claims independently"
-            )
-        
-        if source_reputation < 50:
-            recommendations.append(
-                "Unknown or low-reputation source - cross-reference with established news outlets"
-            )
-        
-        if ai_credibility < 40:
-            recommendations.append(
-                "Low AI credibility score - fact-check all claims before sharing"
-            )
-        
-        # Add red flags to recommendations if present
-        red_flags = gemini_analysis.get("red_flags", [])
-        if red_flags:
-            recommendations.append(f"⚠️ Red flags detected: {', '.join(red_flags[:2])}")
-        
-        # Limit recommendations
-        recommendations = recommendations[:6]
-        
-        # Create analysis method description
-        analysis_method = f"AI Analysis ({ai_credibility}%) + Source Reputation ({source_reputation}%) + Writing Quality ({writing_quality}%)"
-        if len(emotional_triggers) > 0:
-            analysis_method += f" - Emotional Penalty ({len(emotional_triggers)} triggers)"
-        
-        # Mock similar articles (in production, use News API)
-        similar_articles = [
-            {"title": "Related Coverage Available", "source": "Check Reuters, AP", "bias": "Center"},
-            {"title": "Cross-reference Recommended", "source": "Multiple sources", "bias": "Various"}
-        ]
-        
-        result_dict = {
-            "credibilityScore": credibility_score,
-            "biasScore": int(gemini_analysis.get("bias_score", 0)),
-            "category": category,
-            "claims": claims,
-            "emotionalTriggers": emotional_triggers,
-            "sourceReputation": source_reputation,
-            "factCheckResults": len([c for c in claims if c.verified]),
-            "writingQuality": writing_quality,
-            "recommendations": recommendations,
-            "similarArticles": similar_articles,
-            "analysisMethod": analysis_method
-        }
-        
-        # Cache the result
-        save_to_cache(cache_key, result_dict)
-        
-        return AnalysisResult(**result_dict)
-        
-    except HTTPException:
-        raise
-    except Exception as e:
-        print(f"Error in analyze_article: {e}")
-        import traceback
-        traceback.print_exc()
+    """Run multi-stage misinformation, bias, claim, and linguistic forensic analysis."""
+    req_start = time.perf_counter()
+
+    content = request.content.strip()
+    if request.input_type == "text" and len(content) < 50:
         raise HTTPException(
-            status_code=500, 
-            detail=f"Analysis failed: {str(e)}"
+            status_code=400,
+            detail="Text too short for meaningful analysis (minimum 50 characters)",
         )
+    if request.input_type == "url" and len(content) < 8:
+        raise HTTPException(status_code=400, detail="Please provide a valid article URL")
+
+    cache_key = AnalysisCache.build_key(content, request.input_type, request.analysis_depth)
+    if not request.bypass_cache:
+        cached = analysis_cache.get(cache_key)
+        if cached:
+            result_copy = dict(cached)
+            if isinstance(result_copy.get("telemetry"), dict):
+                result_copy["telemetry"] = {
+                    **result_copy["telemetry"],
+                    "cacheHit": True,
+                    "totalMs": max(1, int((time.perf_counter() - req_start) * 1000)),
+                }
+            return AnalysisResult(**result_copy)
+
+    scrape_ms = 0
+    source_metadata = None
+    source_reputation = 50
+    source_reason = "User-supplied raw text (origin domain unknown)"
+    source_category = "Direct Text"
+
+    if request.input_type == "url":
+        scrape_start = time.perf_counter()
+        text, source_metadata = await fetch_article_content(content)
+        scrape_ms = int((time.perf_counter() - scrape_start) * 1000)
+        source_context = (
+            f"Source URL: {content} | Domain: {source_metadata.domain} | "
+            f"Author: {source_metadata.author or 'Unknown'} | Published: {source_metadata.publishedDate or 'Unknown'}"
+        )
+    else:
+        text = content
+        source_context = "Source: User-provided text (source domain unknown)"
+
+    if len(text.strip()) < 80:
+        raise HTTPException(
+            status_code=400,
+            detail="Article content too short or could not extract meaningful journalistic text",
+        )
+
+    # Deterministic linguistic & manipulation forensics
+    forensics_start = time.perf_counter()
+    emotional_triggers, trigger_details = detect_emotional_triggers(text)
+    linguistic_metrics = compute_linguistic_metrics(text, trigger_count=len(emotional_triggers))
+    forensics_ms = int((time.perf_counter() - forensics_start) * 1000)
+
+    # Concurrent Gemini 4 Hydrogen calls for URL mode
+    llm_start = time.perf_counter()
+    if request.input_type == "url" and source_metadata is not None:
+        source_task = analyze_source_with_ai(content, domain_hint=source_metadata.domain)
+        article_task = analyze_with_gemini(text, source_context, analysis_depth=request.analysis_depth)
+        source_info, gemini_analysis = await asyncio.gather(source_task, article_task)
+        source_reputation = source_info["score"]
+        source_reason = source_info["reason"]
+        source_category = source_info["category"]
+        source_metadata = SourceMetadata(
+            **{
+                **source_metadata.model_dump(),
+                "reputationReason": source_reason,
+                "sourceCategory": source_category,
+            }
+        )
+    else:
+        gemini_analysis = await analyze_with_gemini(text, source_context, analysis_depth=request.analysis_depth)
+    llm_ms = int((time.perf_counter() - llm_start) * 1000)
+
+    # Normalize claims
+    claims: List[Claim] = []
+    valid_statuses = {"Supported", "Unverified", "Disputed", "Misleading"}
+    for raw_claim in gemini_analysis.get("claims", [])[:6]:
+        if isinstance(raw_claim, dict) and raw_claim.get("text"):
+            verified = bool(raw_claim.get("verified", False))
+            raw_status = str(raw_claim.get("status", "Supported" if verified else "Unverified"))
+            status = raw_status if raw_status in valid_statuses else ("Supported" if verified else "Unverified")
+            try:
+                conf = float(raw_claim.get("confidence", 0.5))
+            except (TypeError, ValueError):
+                conf = 0.5
+            claims.append(
+                Claim(
+                    text=str(raw_claim["text"])[:500],
+                    verified=verified,
+                    status=status,
+                    confidence=round(max(0.0, min(1.0, conf)), 2),
+                    rationale=str(raw_claim.get("rationale", ""))[:300],
+                )
+            )
+
+    if not claims:
+        claims.append(
+            Claim(
+                text="No specific verifiable factual claims could be isolated from this excerpt.",
+                verified=False,
+                status="Unverified",
+                confidence=0.3,
+                rationale="Insufficient concrete factual assertions for automated verification.",
+            )
+        )
+
+    # Normalize entities
+    valid_entity_types = {"Person", "Organization", "Location", "Policy/Event", "Statistic", "Other"}
+    entities: List[Entity] = []
+    for raw_entity in gemini_analysis.get("entities", [])[:8]:
+        if isinstance(raw_entity, dict) and raw_entity.get("name"):
+            etype = str(raw_entity.get("type", "Other"))
+            if etype not in valid_entity_types:
+                etype = "Other"
+            entities.append(
+                Entity(
+                    name=str(raw_entity["name"])[:80],
+                    type=etype,
+                    context=str(raw_entity.get("context", ""))[:140],
+                )
+            )
+
+    # Normalize sentiment
+    raw_sent = gemini_analysis.get("sentiment") or {}
+    polarity = str(raw_sent.get("polarity", "Neutral"))
+    if polarity not in {"Positive", "Neutral", "Negative", "Mixed"}:
+        polarity = "Neutral"
+    try:
+        sent_score = max(-1.0, min(1.0, float(raw_sent.get("score", 0.0))))
+    except (TypeError, ValueError):
+        sent_score = 0.0
+    sentiment = SentimentAnalysis(
+        polarity=polarity,
+        score=round(sent_score, 2),
+        tone=str(raw_sent.get("tone", "Analytical"))[:40],
+    )
+
+    ai_credibility = _clamp(int(gemini_analysis.get("credibility_score", 50)), 0, 100)
+    writing_quality = _clamp(int(gemini_analysis.get("writing_quality", 60)), 0, 100)
+    bias_score = _clamp(int(gemini_analysis.get("bias_score", 0)), -100, 100)
+    bias_label = _derive_bias_label(bias_score, str(gemini_analysis.get("bias_label", "")))
+
+    # Weighted multi-factor credibility score
+    anti_sensationalism = max(0, 100 - linguistic_metrics.sensationalismIndex)
+    credibility_score = _clamp(
+        int(
+            (ai_credibility * 0.50)
+            + (source_reputation * 0.25)
+            + (writing_quality * 0.15)
+            + (anti_sensationalism * 0.10)
+        ),
+        0,
+        100,
+    )
+
+    if credibility_score >= 70:
+        category = "Credible"
+    elif credibility_score >= 40:
+        category = "Questionable"
+    else:
+        category = "Not Credible"
+
+    red_flags = [str(f)[:200] for f in gemini_analysis.get("red_flags", [])[:6] if f]
+    recommendations = [str(r)[:240] for r in gemini_analysis.get("recommendations", [])[:4] if r]
+
+    if len(emotional_triggers) >= 3:
+        recommendations.insert(
+            0,
+            f"High sensationalism detected ({len(emotional_triggers)} emotional triggers) — verify primary sources independently.",
+        )
+    elif emotional_triggers:
+        recommendations.insert(
+            0,
+            f"{len(emotional_triggers)} emotional trigger(s) flagged — inspect framing before sharing.",
+        )
+    if source_reputation < 50:
+        recommendations.append("Unverified or low-reputation source — cross-check with established wire services.")
+
+    recommendations = recommendations[:6]
+
+    suggested_queries = [str(q)[:120] for q in gemini_analysis.get("fact_check_queries", [])[:3] if q]
+    verification_links = build_verification_links(
+        text=text,
+        entities=entities,
+        suggested_queries=suggested_queries,
+        title=source_metadata.title if source_metadata else None,
+    )
+    similar_articles: List[Dict] = [
+        {"title": link.label, "source": link.provider, "bias": "Reference", "url": link.url}
+        for link in verification_links
+    ]
+
+    analysis_method = (
+        f"Hydrogen AI ({ai_credibility}%) · Source ({source_reputation}%) · "
+        f"Writing ({writing_quality}%) · Objectivity ({anti_sensationalism}%)"
+    )
+
+    total_ms = max(1, int((time.perf_counter() - req_start) * 1000))
+    _metrics["total_analyses"] += 1
+    _metrics["total_latency_ms"] += total_ms
+
+    thinking_level = "HIGH" if request.analysis_depth == "deep" else os.environ.get("GEMINI_THINKING_LEVEL", "LOW")
+
+    result = AnalysisResult(
+        credibilityScore=credibility_score,
+        biasScore=bias_score,
+        category=category,
+        claims=claims,
+        emotionalTriggers=emotional_triggers,
+        sourceReputation=source_reputation,
+        factCheckResults=sum(1 for c in claims if c.verified),
+        writingQuality=writing_quality,
+        recommendations=recommendations,
+        similarArticles=similar_articles,
+        analysisMethod=analysis_method,
+        summary=str(gemini_analysis.get("summary", ""))[:500],
+        biasLabel=bias_label,
+        sentiment=sentiment,
+        entities=entities,
+        redFlags=red_flags,
+        triggerDetails=trigger_details,
+        linguisticMetrics=linguistic_metrics,
+        sourceMetadata=source_metadata,
+        verificationLinks=verification_links,
+        telemetry=Telemetry(
+            model=get_gemini_model(),
+            thinkingLevel=thinking_level,
+            cacheHit=False,
+            scrapeMs=scrape_ms,
+            forensicsMs=forensics_ms,
+            llmMs=llm_ms,
+            totalMs=total_ms,
+            contentHash=cache_key[:12],
+        ),
+    )
+
+    analysis_cache.set(cache_key, result.model_dump())
+    return result
+
 
 @app.get("/stats")
 async def get_stats():
-    """Get API statistics"""
+    """Return runtime cache, telemetry, and NLP catalog statistics."""
+    cache_stats = analysis_cache.stats()
+    total = _metrics["total_analyses"]
+    avg_ms = round(_metrics["total_latency_ms"] / total, 1) if total > 0 else 0.0
+    trigger_count = sum(len(phrases) for phrases in TRIGGER_CATALOG.values())
+
     return {
-        "cache_entries": len(analysis_cache),
-        "emotional_triggers_count": len(EMOTIONAL_TRIGGERS),
-        "api_version": "2.0"
+        "api_version": "3.0.0",
+        "model": get_gemini_model(),
+        "total_analyses": total,
+        "avg_latency_ms": avg_ms,
+        "emotional_triggers_count": trigger_count,
+        "cache_entries": cache_stats["entries"],
+        "cache": cache_stats,
     }
+
 
 @app.delete("/cache")
 async def clear_cache():
-    """Clear analysis cache (useful for testing)"""
-    analysis_cache.clear()
-    return {"message": "Cache cleared", "status": "success"}
+    """Clear analysis cache."""
+    cleared = analysis_cache.clear()
+    return {"message": f"Cleared {cleared} cached entries", "status": "success"}
+
 
 if __name__ == "__main__":
     import uvicorn
+
     uvicorn.run(app, host="0.0.0.0", port=8000)
