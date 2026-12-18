@@ -11,7 +11,7 @@ An end-to-end media forensics and misinformation detection platform powered by *
 
 ## 🌐 Live Demo
 
-- **Frontend (Vercel):** [https://fake-news-detector-rho.vercel.app](https://fake-news-detector-rho.vercel.app/)
+- **Frontend (Vercel):** [https://fake-news-detector-app.vercel.app](https://fake-news-detector-app.vercel.app/)
 
 ---
 
