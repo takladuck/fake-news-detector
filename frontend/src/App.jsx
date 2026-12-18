@@ -1,29 +1,24 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  Activity,
   AlertCircle,
   AlertTriangle,
-  BarChart2,
+  ArrowUpRight,
   Check,
   CheckCircle,
-  Clock,
   Copy,
-  Cpu,
   Download,
-  ExternalLink,
-  FileText,
   Flag,
   Globe,
   Link2,
   MessageSquare,
+  Moon,
   RefreshCw,
   Search,
-  Shield,
+  Sun,
   Trash2,
-  TrendingUp,
-  Zap,
 } from 'lucide-react';
-import RadialGauge from './components/RadialGauge';
+import AnalysisLoader from './components/AnalysisLoader';
+import CredibilityMeter from './components/CredibilityMeter';
 import { OFFLINE_SAMPLE_RESULT, SAMPLE_ARTICLES } from './data/samples';
 import './App.css';
 
@@ -31,6 +26,7 @@ const API_URL =
   import.meta.env.VITE_API_URL || (import.meta.env.PROD ? '/api' : 'http://localhost:8000');
 
 const HISTORY_STORAGE_KEY = 'fnd_analysis_history_v1';
+const THEME_STORAGE_KEY = 'fnd_theme';
 const MAX_HISTORY_ITEMS = 6;
 
 export default function FakeNewsDetector() {
@@ -42,10 +38,15 @@ export default function FakeNewsDetector() {
   const [error, setError] = useState(null);
   const [activeTab, setActiveTab] = useState('claims');
   const [copied, setCopied] = useState(false);
+  const [theme, setTheme] = useState(() => {
+    if (typeof document !== 'undefined') {
+      return document.documentElement.classList.contains('dark') ? 'dark' : 'light';
+    }
+    return 'light';
+  });
   const [backendStatus, setBackendStatus] = useState({
     state: 'checking',
     model: 'gemini-4-hydrogen',
-    cacheSize: 0,
   });
   const [history, setHistory] = useState(() => {
     try {
@@ -67,7 +68,6 @@ export default function FakeNewsDetector() {
           setBackendStatus({
             state: 'online',
             model: data.model || 'gemini-4-hydrogen',
-            cacheSize: data.cache_size ?? 0,
           });
         }
       } catch {
@@ -82,6 +82,17 @@ export default function FakeNewsDetector() {
     };
   }, []);
 
+  const toggleTheme = () => {
+    const next = theme === 'dark' ? 'light' : 'dark';
+    setTheme(next);
+    document.documentElement.classList.toggle('dark', next === 'dark');
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch {
+      // Ignore storage errors
+    }
+  };
+
   const wordCount = useMemo(() => {
     const trimmed = input.trim();
     if (!trimmed) return 0;
@@ -95,7 +106,7 @@ export default function FakeNewsDetector() {
       try {
         localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(next));
       } catch {
-        // Ignore storage quota errors
+        // Ignore storage errors
       }
       return next;
     });
@@ -104,7 +115,7 @@ export default function FakeNewsDetector() {
   const analyzeContent = async ({ bypassCache = false } = {}) => {
     const trimmed = input.trim();
     if (!trimmed) {
-      setError('Please enter an article URL or paste article text to analyze.');
+      setError('Enter an article URL or paste an excerpt to begin analysis.');
       return;
     }
 
@@ -144,7 +155,7 @@ export default function FakeNewsDetector() {
         label:
           payload.sourceMetadata?.title ||
           payload.sourceMetadata?.domain ||
-          trimmed.slice(0, 52) + (trimmed.length > 52 ? '...' : ''),
+          trimmed.slice(0, 48) + (trimmed.length > 48 ? '…' : ''),
         inputType,
         input: trimmed,
         credibilityScore: payload.credibilityScore,
@@ -155,7 +166,7 @@ export default function FakeNewsDetector() {
     } catch (err) {
       console.error('Analysis error:', err);
       setError(
-        err.message || `Failed to reach backend at ${API_URL}. Verify the FastAPI server is running.`
+        err.message || `Could not reach the backend at ${API_URL}. Verify the FastAPI server is running.`
       );
     } finally {
       setLoading(false);
@@ -183,7 +194,7 @@ export default function FakeNewsDetector() {
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `credibility-report-${result.telemetry?.contentHash || 'analysis'}.json`;
+    link.download = `credibility-dossier-${result.telemetry?.contentHash || 'analysis'}.json`;
     link.click();
     URL.revokeObjectURL(url);
   };
@@ -191,16 +202,16 @@ export default function FakeNewsDetector() {
   const copyMarkdownReport = async () => {
     if (!result) return;
     const lines = [
-      `# AI Fake News Detector — Forensic Report`,
+      `# Credibility Dossier — AI Fake News Detector`,
       `- **Verdict:** ${result.category} (${result.credibilityScore}/100)`,
-      `- **Political Bias:** ${result.biasLabel || getBiasLabel(result.biasScore)} (${result.biasScore})`,
+      `- **Bias:** ${result.biasLabel || getBiasLabel(result.biasScore)} (${result.biasScore})`,
       `- **Source Reputation:** ${result.sourceReputation}%`,
       `- **Model:** ${result.telemetry?.model || 'gemini-4-hydrogen'}`,
       ``,
       `## Summary`,
       result.summary || result.analysisMethod,
       ``,
-      `## Key Claims`,
+      `## Claims`,
       ...(result.claims || []).map(
         (c) => `- [${c.status || (c.verified ? 'Supported' : 'Unverified')}] ${c.text} (${Math.round(c.confidence * 100)}%)`
       ),
@@ -213,7 +224,7 @@ export default function FakeNewsDetector() {
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     } catch {
-      // Clipboard fallback ignored
+      // Ignore clipboard failure
     }
   };
 
@@ -248,199 +259,175 @@ export default function FakeNewsDetector() {
   };
 
   return (
-    <div className="app-shell">
-      <div className="bg-grid" aria-hidden="true" />
-      <div className="bg-glow" aria-hidden="true" />
-
-      <div className="workspace">
-        {/* Top Navigation / Telemetry Header */}
-        <header className="topbar">
-          <div className="brand">
-            <div className="brand-mark">
-              <Shield size={22} />
-            </div>
-            <div>
-              <div className="brand-title-row">
-                <h1>AI Fake News Detector</h1>
-                <span className="version-pill">v3.0</span>
-              </div>
-              <p className="brand-subtitle">
-                NLP forensics, factual claim decomposition &amp; bias telemetry
-              </p>
+    <div className="page-shell">
+      <div className="editorial-container">
+        {/* Masthead */}
+        <header className="masthead">
+          <div className="masthead-meta mono">
+            <span>MEDIA FORENSICS &amp; CLAIM VERIFICATION</span>
+            <div className="masthead-right">
+              <span className={`api-status ${backendStatus.state}`}>
+                <span className="status-dot" />
+                {backendStatus.state === 'online'
+                  ? `API ONLINE · ${backendStatus.model}`
+                  : backendStatus.state === 'offline'
+                  ? 'API UNREACHABLE'
+                  : 'CONNECTING…'}
+              </span>
+              <button
+                type="button"
+                onClick={toggleTheme}
+                className="theme-toggle"
+                aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+                title={theme === 'dark' ? 'Light mode' : 'Dark mode'}
+              >
+                {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+              </button>
             </div>
           </div>
 
-          <div className="status-cluster">
-            <div className={`status-pill ${backendStatus.state}`}>
-              <span className="status-dot" />
-              <span>
-                {backendStatus.state === 'online'
-                  ? 'API Online'
-                  : backendStatus.state === 'offline'
-                  ? 'API Unreachable'
-                  : 'Checking API...'}
-              </span>
-            </div>
-            <div className="model-pill" title="Active Gemini Model">
-              <Cpu size={14} />
-              <span>{backendStatus.model}</span>
-            </div>
+          <div className="masthead-title-block">
+            <h1>AI Fake News Detector</h1>
+            <p className="masthead-dek">
+              Inspect articles and excerpts for factual claim reliability, framing bias, linguistic
+              sensationalism, and source provenance.
+            </p>
           </div>
         </header>
 
-        {/* Input Workbench */}
-        <section className="panel workbench-panel">
-          <div className="workbench-controls">
-            <div className="segmented-control" role="tablist" aria-label="Input mode">
+        {/* Input Desk */}
+        <section className="desk-panel" aria-label="Article analysis input">
+          <div className="desk-toolbar">
+            <div className="mode-tabs" role="tablist" aria-label="Input format">
               <button
                 type="button"
+                role="tab"
+                aria-selected={inputType === 'url'}
                 onClick={() => setInputType('url')}
-                className={`seg-btn ${inputType === 'url' ? 'active' : ''}`}
+                className={`mode-tab ${inputType === 'url' ? 'active' : ''}`}
               >
-                <Link2 size={15} />
+                <Link2 size={14} />
                 Article URL
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={inputType === 'text'}
                 onClick={() => setInputType('text')}
-                className={`seg-btn ${inputType === 'text' ? 'active' : ''}`}
+                className={`mode-tab ${inputType === 'text' ? 'active' : ''}`}
               >
-                <MessageSquare size={15} />
-                Raw Text
+                <MessageSquare size={14} />
+                Paste Excerpt
               </button>
             </div>
 
-            <div className="depth-control" title="Choose Gemini 4 Hydrogen reasoning budget">
-              <span className="depth-label">Reasoning:</span>
+            <div className="depth-switch" aria-label="Reasoning depth">
+              <span className="depth-caption mono">REASONING</span>
               <button
                 type="button"
                 onClick={() => setAnalysisDepth('fast')}
-                className={`depth-btn ${analysisDepth === 'fast' ? 'active' : ''}`}
+                className={`depth-opt ${analysisDepth === 'fast' ? 'active' : ''}`}
               >
-                <Zap size={13} />
                 Fast
               </button>
               <button
                 type="button"
                 onClick={() => setAnalysisDepth('deep')}
-                className={`depth-btn ${analysisDepth === 'deep' ? 'active' : ''}`}
+                className={`depth-opt ${analysisDepth === 'deep' ? 'active' : ''}`}
               >
-                <Activity size={13} />
                 Deep
               </button>
             </div>
           </div>
 
           {inputType === 'url' ? (
-            <div className="input-wrap">
-              <Globe size={18} className="input-prefix-icon" />
+            <div className="field-wrap">
+              <Globe size={16} className="field-icon" />
               <input
                 type="url"
-                placeholder="https://www.reuters.com/world/... (public article URL)"
+                placeholder="https://www.reuters.com/world/..."
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && !loading && analyzeContent()}
-                className="url-input"
+                className="field-input has-icon"
               />
             </div>
           ) : (
-            <div className="textarea-wrap">
+            <div>
               <textarea
-                placeholder="Paste a news article, social post, or excerpt (minimum 50 characters)..."
+                placeholder="Paste a news story, headline, or social claim (at least 50 characters)..."
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 rows={6}
-                className="text-input"
+                className="field-textarea"
               />
-              <div className="text-meta">
+              <div className="field-counter mono">
                 <span>{wordCount} words</span>
                 <span>{input.length} chars</span>
               </div>
             </div>
           )}
 
-          {/* Preset Samples */}
-          <div className="sample-bar">
-            <span className="sample-label">Try sample:</span>
-            <div className="sample-chips">
+          <div className="desk-footer">
+            <div className="sample-row">
+              <span className="sample-prefix mono">SAMPLES:</span>
               {SAMPLE_ARTICLES.map((sample) => (
                 <button
                   key={sample.id}
                   type="button"
                   onClick={() => loadSample(sample)}
-                  className="sample-chip"
+                  className="sample-link"
                 >
-                  <FileText size={13} />
-                  <span>{sample.label}</span>
-                  <span className="sample-chip-tag">{sample.badge}</span>
+                  {sample.label}
                 </button>
               ))}
+            </div>
+
+            <div className="desk-actions">
+              {input && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInput('');
+                    setError(null);
+                  }}
+                  className="icon-btn"
+                  title="Clear input"
+                  aria-label="Clear input"
+                >
+                  <Trash2 size={15} />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => analyzeContent({ bypassCache: false })}
+                disabled={!input.trim() || loading}
+                className="btn-primary"
+              >
+                <Search size={15} />
+                {loading ? 'Analyzing…' : 'Analyze'}
+              </button>
             </div>
           </div>
 
           {error && (
-            <div className="error-banner" role="alert">
-              <AlertTriangle size={18} className="error-icon" />
-              <div className="error-body">
-                <div className="error-title">Analysis Request Failed</div>
-                <div className="error-msg">{error}</div>
-                <div className="error-actions">
-                  <button type="button" onClick={loadOfflineDemo} className="ghost-btn">
-                    Preview Offline Sample Report
-                  </button>
-                </div>
+            <div className="error-notice" role="alert">
+              <AlertTriangle size={16} className="error-ico" />
+              <div className="error-copy">
+                <strong>Analysis could not be completed.</strong> {error}
               </div>
+              <button type="button" onClick={loadOfflineDemo} className="sample-link">
+                Preview offline sample
+              </button>
             </div>
           )}
-
-          <div className="submit-row">
-            <button
-              type="button"
-              onClick={() => analyzeContent({ bypassCache: false })}
-              disabled={!input.trim() || loading}
-              className="primary-btn"
-            >
-              {loading ? (
-                <>
-                  <span className="spinner" />
-                  Running NLP &amp; Hydrogen Verification...
-                </>
-              ) : (
-                <>
-                  <Search size={18} />
-                  Run Credibility Analysis
-                </>
-              )}
-            </button>
-
-            {input && (
-              <button
-                type="button"
-                onClick={() => {
-                  setInput('');
-                  setError(null);
-                }}
-                className="secondary-btn"
-                title="Clear input"
-              >
-                <Trash2 size={16} />
-              </button>
-            )}
-          </div>
         </section>
 
-        {/* Recent History Strip */}
-        {history.length > 0 && (
-          <section className="history-strip">
-            <div className="history-header">
-              <span className="history-title">
-                <Clock size={14} /> Recent Analyses
-              </span>
-              <button type="button" onClick={clearHistory} className="link-btn">
-                Clear
-              </button>
-            </div>
-            <div className="history-items">
+        {/* Recent History */}
+        {history.length > 0 && !loading && (
+          <section className="history-bar" aria-label="Recent analyses">
+            <span className="history-kicker mono">RECENT:</span>
+            <div className="history-list">
               {history.map((item) => (
                 <button
                   key={item.id}
@@ -451,263 +438,255 @@ export default function FakeNewsDetector() {
                     setResult(item.result);
                     setError(null);
                   }}
-                  className="history-pill"
+                  className="history-item"
                 >
-                  <span className={`history-score ${getScoreTone(item.credibilityScore)}`}>
+                  <span className={`history-badge mono ${getScoreTone(item.credibilityScore)}`}>
                     {item.credibilityScore}
                   </span>
-                  <span className="history-text">{item.label}</span>
-                  <span className="history-time">{item.timestamp}</span>
+                  <span className="history-name">{item.label}</span>
                 </button>
               ))}
             </div>
+            <button type="button" onClick={clearHistory} className="clear-history mono">
+              Clear
+            </button>
           </section>
         )}
 
-        {/* Analysis Results */}
-        {result && (
-          <main className="results-stack">
-            {/* Executive Verdict Header */}
-            <section className="panel verdict-panel">
-              <div className="verdict-top">
-                <div className="verdict-badges">
-                  <span className={`verdict-badge ${getScoreTone(result.credibilityScore)}`}>
-                    {result.category}
+        {/* Loading State */}
+        {loading && <AnalysisLoader inputType={inputType} analysisDepth={analysisDepth} />}
+
+        {/* Results Dossier */}
+        {result && !loading && (
+          <main className="dossier">
+            {/* Dossier Header */}
+            <section className="dossier-header">
+              <div className="dossier-meta-row">
+                <div className="dossier-tags mono">
+                  <span className={`verdict-tag ${getScoreTone(result.credibilityScore)}`}>
+                    {result.category.toUpperCase()}
                   </span>
                   {result.isOfflinePreview ? (
-                    <span className="meta-badge warning">OFFLINE SAMPLE PREVIEW</span>
+                    <span className="meta-note">OFFLINE SAMPLE</span>
                   ) : (
-                    <span className={`meta-badge ${result.telemetry?.cacheHit ? 'cached' : 'live'}`}>
-                      {result.telemetry?.cacheHit ? 'CACHE HIT' : 'LIVE HYDROGEN'}
-                    </span>
-                  )}
-                  {result.telemetry && (
-                    <span className="meta-badge mono">
-                      {result.telemetry.model} · {result.telemetry.thinkingLevel} ·{' '}
-                      {result.telemetry.totalMs}ms
+                    <span className="meta-note">
+                      {result.telemetry?.cacheHit ? 'CACHED' : 'LIVE'} ·{' '}
+                      {result.telemetry?.model || 'gemini-4-hydrogen'} ·{' '}
+                      {result.telemetry?.totalMs ?? 0}ms
                     </span>
                   )}
                 </div>
 
-                <div className="verdict-actions">
+                <div className="dossier-tools">
                   {!result.isOfflinePreview && (
                     <button
                       type="button"
                       onClick={() => analyzeContent({ bypassCache: true })}
-                      disabled={loading}
-                      className="action-btn"
-                      title="Bypass cache and re-run analysis"
+                      className="tool-btn"
                     >
-                      <RefreshCw size={14} />
-                      Re-analyze
+                      <RefreshCw size={13} />
+                      Re-run
                     </button>
                   )}
-                  <button type="button" onClick={copyMarkdownReport} className="action-btn">
-                    {copied ? <Check size={14} /> : <Copy size={14} />}
-                    {copied ? 'Copied' : 'Copy Report'}
+                  <button type="button" onClick={copyMarkdownReport} className="tool-btn">
+                    {copied ? <Check size={13} /> : <Copy size={13} />}
+                    {copied ? 'Copied' : 'Copy'}
                   </button>
-                  <button type="button" onClick={exportJson} className="action-btn">
-                    <Download size={14} />
+                  <button type="button" onClick={exportJson} className="tool-btn">
+                    <Download size={13} />
                     JSON
                   </button>
                 </div>
               </div>
 
-              {result.summary && <p className="verdict-summary">{result.summary}</p>}
-              <div className="scoring-formula">{result.analysisMethod}</div>
+              {result.summary && <p className="dossier-summary">{result.summary}</p>}
+              <div className="dossier-formula mono">{result.analysisMethod}</div>
             </section>
 
-            {/* Primary KPI Grid */}
-            <section className="kpi-grid">
-              <div className="panel kpi-card gauge-card">
-                <span className="kpi-label">CREDIBILITY SCORE</span>
-                <RadialGauge score={result.credibilityScore} />
-                <span className={`kpi-sub ${getScoreTone(result.credibilityScore)}`}>
-                  {result.category}
-                </span>
+            {/* 3-Column Broadsheet Score Table */}
+            <section className="score-strip" aria-label="Credibility and bias metrics">
+              <div className="score-cell">
+                <span className="kicker">01 · CREDIBILITY INDEX</span>
+                <CredibilityMeter score={result.credibilityScore} />
+                <div className="cell-footnote">
+                  Weighted score across AI verification, source track record, writing rigor, and
+                  neutrality.
+                </div>
               </div>
 
-              <div className="panel kpi-card">
-                <span className="kpi-label">POLITICAL BIAS &amp; FRAMING</span>
-                <div className="bias-heading">
-                  <span className="bias-title">
+              <div className="score-cell">
+                <span className="kicker">02 · FRAMING &amp; TONE</span>
+                <div className="bias-readout">
+                  <span className="bias-word">
                     {result.biasLabel || getBiasLabel(result.biasScore)}
                   </span>
-                  <span className="mono bias-num">
+                  <span className="bias-val mono">
                     {result.biasScore > 0 ? `+${result.biasScore}` : result.biasScore}
                   </span>
                 </div>
-                <div className="spectrum-wrap">
-                  <div className="spectrum-track">
-                    <div
-                      className="spectrum-thumb"
-                      style={{ left: `${Math.max(2, Math.min(98, 50 + result.biasScore / 2))}%` }}
-                    />
-                  </div>
-                  <div className="spectrum-scale">
-                    <span>Left (-100)</span>
-                    <span>Center (0)</span>
-                    <span>Right (+100)</span>
-                  </div>
+                <div className="ruler-track">
+                  <div
+                    className="ruler-pin"
+                    style={{ left: `${Math.max(3, Math.min(97, 50 + result.biasScore / 2))}%` }}
+                  />
                 </div>
-                <div className="sentiment-row">
-                  <span className="sentiment-chip">
+                <div className="ruler-labels mono">
+                  <span>LEFT</span>
+                  <span>CENTER</span>
+                  <span>RIGHT</span>
+                </div>
+                <div className="tone-line">
+                  <span>
                     Polarity: <strong>{result.sentiment?.polarity || 'Neutral'}</strong>
                   </span>
-                  <span className="sentiment-chip">
+                  <span>·</span>
+                  <span>
                     Tone: <strong>{result.sentiment?.tone || 'Analytical'}</strong>
                   </span>
                 </div>
               </div>
 
-              <div className="panel kpi-card mini-stats-card">
-                <span className="kpi-label">SIGNAL BREAKDOWN</span>
-                <div className="mini-stat-list">
-                  <div className="mini-stat-row">
-                    <span>Source Reputation</span>
-                    <strong className="mono">{result.sourceReputation}%</strong>
-                  </div>
-                  <div className="progress-track">
-                    <div
-                      className="progress-fill indigo"
-                      style={{ width: `${result.sourceReputation}%` }}
-                    />
-                  </div>
-
-                  <div className="mini-stat-row">
-                    <span>Writing Quality</span>
-                    <strong className="mono">{result.writingQuality}%</strong>
-                  </div>
-                  <div className="progress-track">
-                    <div
-                      className="progress-fill emerald"
-                      style={{ width: `${result.writingQuality}%` }}
-                    />
+              <div className="score-cell">
+                <span className="kicker">03 · SUB-SIGNALS</span>
+                <div className="signal-rows">
+                  <div className="signal-item">
+                    <div className="signal-head">
+                      <span>Source Reputation</span>
+                      <span className="mono">{result.sourceReputation}%</span>
+                    </div>
+                    <div className="hairline-bar">
+                      <div
+                        className="hairline-fill"
+                        style={{ width: `${result.sourceReputation}%` }}
+                      />
+                    </div>
                   </div>
 
-                  <div className="mini-stat-row">
-                    <span>Sensationalism Risk</span>
-                    <strong className="mono">
-                      {result.linguisticMetrics?.sensationalismIndex ??
-                        Math.min(100, (result.emotionalTriggers?.length || 0) * 18)}
-                      %
-                    </strong>
+                  <div className="signal-item">
+                    <div className="signal-head">
+                      <span>Writing Quality</span>
+                      <span className="mono">{result.writingQuality}%</span>
+                    </div>
+                    <div className="hairline-bar">
+                      <div
+                        className="hairline-fill"
+                        style={{ width: `${result.writingQuality}%` }}
+                      />
+                    </div>
                   </div>
-                  <div className="progress-track">
-                    <div
-                      className="progress-fill amber"
-                      style={{
-                        width: `${
-                          result.linguisticMetrics?.sensationalismIndex ??
-                          Math.min(100, (result.emotionalTriggers?.length || 0) * 18)
-                        }%`,
-                      }}
-                    />
+
+                  <div className="signal-item">
+                    <div className="signal-head">
+                      <span>Sensationalism Risk</span>
+                      <span className="mono">
+                        {result.linguisticMetrics?.sensationalismIndex ??
+                          Math.min(100, (result.emotionalTriggers?.length || 0) * 18)}
+                        %
+                      </span>
+                    </div>
+                    <div className="hairline-bar">
+                      <div
+                        className="hairline-fill warn"
+                        style={{
+                          width: `${
+                            result.linguisticMetrics?.sensationalismIndex ??
+                            Math.min(100, (result.emotionalTriggers?.length || 0) * 18)
+                          }%`,
+                        }}
+                      />
+                    </div>
                   </div>
                 </div>
               </div>
             </section>
 
-            {/* Forensic Tabs */}
-            <div className="forensic-tabs" role="tablist">
+            {/* Section Tabs */}
+            <nav className="section-tabs" aria-label="Forensic report sections">
               <button
                 type="button"
                 onClick={() => setActiveTab('claims')}
-                className={`tab-btn ${activeTab === 'claims' ? 'active' : ''}`}
+                className={`sec-tab ${activeTab === 'claims' ? 'active' : ''}`}
               >
-                <CheckCircle size={15} />
                 Claims &amp; Entities ({result.claims?.length || 0})
               </button>
               <button
                 type="button"
                 onClick={() => setActiveTab('linguistics')}
-                className={`tab-btn ${activeTab === 'linguistics' ? 'active' : ''}`}
+                className={`sec-tab ${activeTab === 'linguistics' ? 'active' : ''}`}
               >
-                <BarChart2 size={15} />
                 Linguistic Forensics
               </button>
               <button
                 type="button"
                 onClick={() => setActiveTab('verification')}
-                className={`tab-btn ${activeTab === 'verification' ? 'active' : ''}`}
+                className={`sec-tab ${activeTab === 'verification' ? 'active' : ''}`}
               >
-                <Globe size={15} />
-                Source &amp; Fact-Check Links
+                Source &amp; Cross-Reference
               </button>
-            </div>
+            </nav>
 
             {activeTab === 'claims' && (
-              <div className="two-col-grid">
-                {/* Claims */}
-                <section className="panel">
-                  <div className="panel-head">
-                    <h2>Factual Claims Decomposition</h2>
-                    <span className="count-pill mono">
+              <div className="editorial-split">
+                <section className="split-main">
+                  <div className="section-head">
+                    <h2>Factual Claims</h2>
+                    <span className="mono count-note">
                       {result.factCheckResults} / {result.claims?.length || 0} supported
                     </span>
                   </div>
-                  <div className="claims-stack">
+                  <div className="claims-list">
                     {(result.claims || []).map((claim, idx) => {
                       const statusClass = getClaimStatusClass(claim);
                       return (
-                        <div key={idx} className={`claim-card ${statusClass}`}>
-                          <div className="claim-top">
-                            <span className={`claim-status ${statusClass}`}>
+                        <article key={idx} className={`claim-row ${statusClass}`}>
+                          <div className="claim-row-meta mono">
+                            <span className={`claim-pill ${statusClass}`}>
                               {claim.verified ? (
-                                <CheckCircle size={13} />
+                                <CheckCircle size={12} />
                               ) : (
-                                <AlertCircle size={13} />
+                                <AlertCircle size={12} />
                               )}
-                              {claim.status || (claim.verified ? 'Supported' : 'Unverified')}
+                              {(claim.status || (claim.verified ? 'Supported' : 'Unverified')).toUpperCase()}
                             </span>
-                            <span className="mono confidence-text">
-                              {Math.round((claim.confidence || 0) * 100)}% confidence
-                            </span>
+                            <span>{Math.round((claim.confidence || 0) * 100)}% CONFIDENCE</span>
                           </div>
-                          <p className="claim-statement">{claim.text}</p>
-                          {claim.rationale && <p className="claim-rationale">{claim.rationale}</p>}
-                          <div className="confidence-bar">
-                            <div
-                              className={`confidence-fill ${statusClass}`}
-                              style={{ width: `${Math.round((claim.confidence || 0) * 100)}%` }}
-                            />
-                          </div>
-                        </div>
+                          <p className="claim-copy">{claim.text}</p>
+                          {claim.rationale && <p className="claim-why">{claim.rationale}</p>}
+                        </article>
                       );
                     })}
                   </div>
                 </section>
 
-                {/* Entities + Red Flags + Recommendations */}
-                <div className="right-stack">
+                <aside className="split-side">
                   {result.entities && result.entities.length > 0 && (
-                    <section className="panel">
-                      <div className="panel-head">
-                        <h2>Named Entities (NER)</h2>
-                        <span className="count-pill mono">{result.entities.length} extracted</span>
+                    <section className="side-block">
+                      <div className="section-head">
+                        <h2>Named Entities</h2>
+                        <span className="mono count-note">{result.entities.length}</span>
                       </div>
-                      <div className="entity-grid">
+                      <ul className="entity-list">
                         {result.entities.map((ent, idx) => (
-                          <div key={idx} className="entity-chip">
-                            <div className="entity-top">
-                              <span className="entity-name">{ent.name}</span>
-                              <span className="entity-type">{ent.type}</span>
+                          <li key={idx} className="entity-row">
+                            <div className="entity-row-head">
+                              <strong>{ent.name}</strong>
+                              <span className="entity-kind mono">{ent.type}</span>
                             </div>
-                            {ent.context && <div className="entity-context">{ent.context}</div>}
-                          </div>
+                            {ent.context && <p className="entity-desc">{ent.context}</p>}
+                          </li>
                         ))}
-                      </div>
+                      </ul>
                     </section>
                   )}
 
                   {result.redFlags && result.redFlags.length > 0 && (
-                    <section className="panel alert-panel">
-                      <div className="panel-head">
+                    <section className="side-block flag-block">
+                      <div className="section-head">
                         <h2>
-                          <Flag size={16} /> Journalistic Red Flags
+                          <Flag size={14} /> Red Flags
                         </h2>
                       </div>
-                      <ul className="flag-list">
+                      <ul className="bullet-list">
                         {result.redFlags.map((flag, idx) => (
                           <li key={idx}>{flag}</li>
                         ))}
@@ -716,229 +695,219 @@ export default function FakeNewsDetector() {
                   )}
 
                   {result.recommendations && result.recommendations.length > 0 && (
-                    <section className="panel">
-                      <div className="panel-head">
-                        <h2>Verification Recommendations</h2>
+                    <section className="side-block">
+                      <div className="section-head">
+                        <h2>Reader Guidance</h2>
                       </div>
-                      <ul className="rec-list">
+                      <ul className="bullet-list">
                         {result.recommendations.map((rec, idx) => (
-                          <li key={idx}>
-                            <TrendingUp size={15} className="rec-icon" />
-                            <span>{rec}</span>
-                          </li>
+                          <li key={idx}>{rec}</li>
                         ))}
                       </ul>
                     </section>
                   )}
-                </div>
+                </aside>
               </div>
             )}
 
             {activeTab === 'linguistics' && (
-              <div className="two-col-grid">
-                <section className="panel">
-                  <div className="panel-head">
-                    <h2>Linguistic &amp; Readability Telemetry</h2>
-                    <span className="count-pill mono">Deterministic NLP</span>
+              <div className="editorial-split">
+                <section className="split-main">
+                  <div className="section-head">
+                    <h2>Linguistic &amp; Readability Metrics</h2>
+                    <span className="mono count-note">DETERMINISTIC NLP</span>
                   </div>
                   {result.linguisticMetrics ? (
-                    <div className="telemetry-grid">
-                      <div className="telemetry-tile">
-                        <span className="tile-label">Word Count</span>
-                        <strong className="tile-val mono">
-                          {result.linguisticMetrics.wordCount}
-                        </strong>
+                    <div className="metric-table">
+                      <div className="metric-cell">
+                        <span className="metric-k">Word Count</span>
+                        <strong className="metric-v mono">{result.linguisticMetrics.wordCount}</strong>
                       </div>
-                      <div className="telemetry-tile">
-                        <span className="tile-label">Flesch Reading Ease</span>
-                        <strong className="tile-val mono">
+                      <div className="metric-cell">
+                        <span className="metric-k">Flesch Reading Ease</span>
+                        <strong className="metric-v mono">
                           {result.linguisticMetrics.fleschReadingEase}
                         </strong>
                       </div>
-                      <div className="telemetry-tile">
-                        <span className="tile-label">Avg Sentence Length</span>
-                        <strong className="tile-val mono">
+                      <div className="metric-cell">
+                        <span className="metric-k">Avg Sentence Length</span>
+                        <strong className="metric-v mono">
                           {result.linguisticMetrics.avgSentenceLength}w
                         </strong>
                       </div>
-                      <div className="telemetry-tile">
-                        <span className="tile-label">Lexical Diversity</span>
-                        <strong className="tile-val mono">
+                      <div className="metric-cell">
+                        <span className="metric-k">Lexical Diversity</span>
+                        <strong className="metric-v mono">
                           {Math.round(result.linguisticMetrics.lexicalDiversity * 100)}%
                         </strong>
                       </div>
-                      <div className="telemetry-tile">
-                        <span className="tile-label">Quoted Attributions</span>
-                        <strong className="tile-val mono">
-                          {result.linguisticMetrics.quoteCount}
-                        </strong>
+                      <div className="metric-cell">
+                        <span className="metric-k">Quoted Attributions</span>
+                        <strong className="metric-v mono">{result.linguisticMetrics.quoteCount}</strong>
                       </div>
-                      <div className="telemetry-tile">
-                        <span className="tile-label">Numeric Evidence</span>
-                        <strong className="tile-val mono">
+                      <div className="metric-cell">
+                        <span className="metric-k">Numeric Citations</span>
+                        <strong className="metric-v mono">
                           {result.linguisticMetrics.numericDataPoints}
                         </strong>
                       </div>
-                      <div className="telemetry-tile">
-                        <span className="tile-label">ALL-CAPS Ratio</span>
-                        <strong className="tile-val mono">
+                      <div className="metric-cell">
+                        <span className="metric-k">ALL-CAPS Ratio</span>
+                        <strong className="metric-v mono">
                           {(result.linguisticMetrics.uppercaseRatio * 100).toFixed(1)}%
                         </strong>
                       </div>
-                      <div className="telemetry-tile">
-                        <span className="tile-label">Objectivity Score</span>
-                        <strong className="tile-val mono">
+                      <div className="metric-cell">
+                        <span className="metric-k">Objectivity Score</span>
+                        <strong className="metric-v mono">
                           {result.linguisticMetrics.objectivityScore}%
                         </strong>
                       </div>
                     </div>
                   ) : (
-                    <p className="muted-copy">Linguistic metrics unavailable for this response.</p>
+                    <p className="muted-p">Linguistic metrics unavailable for this entry.</p>
                   )}
                 </section>
 
-                <section className="panel">
-                  <div className="panel-head">
-                    <h2>Emotional &amp; Manipulation Triggers</h2>
-                    <span className="count-pill mono">
-                      {result.emotionalTriggers?.length || 0} flagged
-                    </span>
-                  </div>
-                  {result.triggerDetails && result.triggerDetails.length > 0 ? (
-                    <div className="trigger-grid">
-                      {result.triggerDetails.map((t, idx) => (
-                        <div key={idx} className="trigger-pill">
-                          <span className="trigger-phrase">{t.phrase}</span>
-                          <span className="trigger-cat">{t.category}</span>
-                        </div>
-                      ))}
+                <aside className="split-side">
+                  <section className="side-block">
+                    <div className="section-head">
+                      <h2>Emotional Triggers</h2>
+                      <span className="mono count-note">
+                        {result.emotionalTriggers?.length || 0} FLAGGED
+                      </span>
                     </div>
-                  ) : result.emotionalTriggers && result.emotionalTriggers.length > 0 ? (
-                    <div className="trigger-grid">
-                      {result.emotionalTriggers.map((phrase, idx) => (
-                        <div key={idx} className="trigger-pill">
-                          <span className="trigger-phrase">{phrase}</span>
-                        </div>
-                      ))}
-                    </div>
-                  ) : (
-                    <div className="clean-state">
-                      <CheckCircle size={18} />
-                      <span>No high-arousal manipulation or clickbait triggers detected.</span>
-                    </div>
-                  )}
-
-                  {result.telemetry && (
-                    <div className="pipeline-box">
-                      <h3>Pipeline Execution Breakdown</h3>
-                      <div className="pipeline-metrics mono">
-                        <span>Scrape: {result.telemetry.scrapeMs}ms</span>
-                        <span>Forensics: {result.telemetry.forensicsMs}ms</span>
-                        <span>Hydrogen LLM: {result.telemetry.llmMs}ms</span>
-                        <span>Total: {result.telemetry.totalMs}ms</span>
+                    {result.triggerDetails && result.triggerDetails.length > 0 ? (
+                      <div className="trigger-list">
+                        {result.triggerDetails.map((t, idx) => (
+                          <div key={idx} className="trigger-item">
+                            <span className="trigger-word">{t.phrase}</span>
+                            <span className="trigger-kind mono">{t.category}</span>
+                          </div>
+                        ))}
                       </div>
-                    </div>
-                  )}
-                </section>
+                    ) : result.emotionalTriggers && result.emotionalTriggers.length > 0 ? (
+                      <div className="trigger-list">
+                        {result.emotionalTriggers.map((phrase, idx) => (
+                          <div key={idx} className="trigger-item">
+                            <span className="trigger-word">{phrase}</span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="muted-p">
+                        No high-arousal manipulation or clickbait triggers detected.
+                      </p>
+                    )}
+
+                    {result.telemetry && (
+                      <div className="timing-footer mono">
+                        <div>SCRAPE: {result.telemetry.scrapeMs}ms</div>
+                        <div>FORENSICS: {result.telemetry.forensicsMs}ms</div>
+                        <div>HYDROGEN LLM: {result.telemetry.llmMs}ms</div>
+                        <div>TOTAL: {result.telemetry.totalMs}ms</div>
+                      </div>
+                    )}
+                  </section>
+                </aside>
               </div>
             )}
 
             {activeTab === 'verification' && (
-              <div className="two-col-grid">
-                <section className="panel">
-                  <div className="panel-head">
-                    <h2>Source Intelligence</h2>
-                    <span className="count-pill mono">{result.sourceReputation}/100</span>
+              <div className="editorial-split">
+                <section className="split-main">
+                  <div className="section-head">
+                    <h2>Source Provenance</h2>
+                    <span className="mono count-note">{result.sourceReputation} / 100</span>
                   </div>
                   {result.sourceMetadata ? (
-                    <div className="meta-table">
-                      <div className="meta-row">
-                        <span>Domain</span>
-                        <strong className="mono">{result.sourceMetadata.domain}</strong>
+                    <dl className="kv-list">
+                      <div className="kv-row">
+                        <dt>Domain</dt>
+                        <dd className="mono">{result.sourceMetadata.domain}</dd>
                       </div>
-                      <div className="meta-row">
-                        <span>Transport</span>
-                        <strong>{result.sourceMetadata.isHttps ? 'HTTPS Verified' : 'HTTP'}</strong>
+                      <div className="kv-row">
+                        <dt>Transport</dt>
+                        <dd>{result.sourceMetadata.isHttps ? 'HTTPS' : 'HTTP'}</dd>
                       </div>
                       {result.sourceMetadata.sourceCategory && (
-                        <div className="meta-row">
-                          <span>Classification</span>
-                          <strong>{result.sourceMetadata.sourceCategory}</strong>
+                        <div className="kv-row">
+                          <dt>Classification</dt>
+                          <dd>{result.sourceMetadata.sourceCategory}</dd>
                         </div>
                       )}
                       {result.sourceMetadata.author && (
-                        <div className="meta-row">
-                          <span>Author</span>
-                          <strong>{result.sourceMetadata.author}</strong>
+                        <div className="kv-row">
+                          <dt>Byline</dt>
+                          <dd>{result.sourceMetadata.author}</dd>
                         </div>
                       )}
                       {result.sourceMetadata.publishedDate && (
-                        <div className="meta-row">
-                          <span>Published</span>
-                          <strong className="mono">{result.sourceMetadata.publishedDate}</strong>
+                        <div className="kv-row">
+                          <dt>Published</dt>
+                          <dd className="mono">{result.sourceMetadata.publishedDate}</dd>
                         </div>
                       )}
-                      <div className="meta-row">
-                        <span>Outbound Citations</span>
-                        <strong className="mono">{result.sourceMetadata.outboundLinksCount}</strong>
+                      <div className="kv-row">
+                        <dt>Outbound Citations</dt>
+                        <dd className="mono">{result.sourceMetadata.outboundLinksCount}</dd>
                       </div>
                       {result.sourceMetadata.reputationReason && (
                         <p className="reputation-note">{result.sourceMetadata.reputationReason}</p>
                       )}
-                    </div>
+                    </dl>
                   ) : (
-                    <p className="muted-copy">
-                      Analyzed as raw text without an origin URL. Switch to Article URL mode to
-                      inspect domain reputation, SSL status, byline metadata, and outbound citations.
+                    <p className="muted-p">
+                      Submitted as raw text without an origin URL. Switch to Article URL mode to
+                      inspect domain track record, SSL status, bylines, and outbound citations.
                     </p>
                   )}
                 </section>
 
-                <section className="panel">
-                  <div className="panel-head">
-                    <h2>Independent Cross-Reference</h2>
-                    <span className="count-pill mono">Live Search</span>
-                  </div>
-                  <div className="verify-links">
-                    {(result.verificationLinks && result.verificationLinks.length > 0
-                      ? result.verificationLinks
-                      : (result.similarArticles || []).map((a) => ({
-                          label: a.title,
-                          provider: a.source,
-                          url: a.url || 'https://toolbox.google.com/factcheck/explorer',
-                          query: '',
-                        }))
-                    ).map((item, idx) => (
-                      <a
-                        key={idx}
-                        href={item.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="verify-link-card"
-                      >
-                        <div>
-                          <div className="verify-label">{item.label}</div>
-                          <div className="verify-query">
-                            {item.provider}
-                            {item.query ? ` · "${item.query}"` : ''}
+                <aside className="split-side">
+                  <section className="side-block">
+                    <div className="section-head">
+                      <h2>Cross-Reference Search</h2>
+                    </div>
+                    <div className="xref-list">
+                      {(result.verificationLinks && result.verificationLinks.length > 0
+                        ? result.verificationLinks
+                        : (result.similarArticles || []).map((a) => ({
+                            label: a.title,
+                            provider: a.source,
+                            url: a.url || 'https://toolbox.google.com/factcheck/explorer',
+                            query: '',
+                          }))
+                      ).map((item, idx) => (
+                        <a
+                          key={idx}
+                          href={item.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="xref-row"
+                        >
+                          <div>
+                            <div className="xref-title">{item.label}</div>
+                            <div className="xref-sub">
+                              {item.provider}
+                              {item.query ? ` · “${item.query}”` : ''}
+                            </div>
                           </div>
-                        </div>
-                        <ExternalLink size={16} />
-                      </a>
-                    ))}
-                  </div>
-                </section>
+                          <ArrowUpRight size={15} />
+                        </a>
+                      ))}
+                    </div>
+                  </section>
+                </aside>
               </div>
             )}
           </main>
         )}
 
         {/* Footer */}
-        <footer className="app-footer">
-          <div>
-            FastAPI · React · Gemini 4 Hydrogen (<code>{backendStatus.model}</code>)
-          </div>
-          <div className="footer-author">
+        <footer className="site-footer">
+          <span className="mono">FASTAPI · REACT · GEMINI 4 HYDROGEN</span>
+          <span>
             Built by <strong>Mohit Kumar Singh</strong> ·{' '}
             <a href="https://github.com/takladuck" target="_blank" rel="noopener noreferrer">
               GitHub
@@ -947,7 +916,7 @@ export default function FakeNewsDetector() {
             <a href="https://linkedin.com/in/mohittdg" target="_blank" rel="noopener noreferrer">
               LinkedIn
             </a>
-          </div>
+          </span>
         </footer>
       </div>
     </div>
